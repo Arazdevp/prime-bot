@@ -4,7 +4,7 @@ from datetime import datetime
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 from bot.config import (
     get_settings,
@@ -19,18 +19,22 @@ from bot.utils.retry import async_retry
 logger = logging.getLogger(__name__)
 
 _FREE_CHAT_KEYWORDS = ("گفتگوی آزاد", "گفتگو آزاد", "the hub")
+_ENGLISH_CHAT_KEYWORDS = ("زبان انگلیسی", "انگلیسی")
+_ENGLISH_WORD_RE = re.compile(r"\benglish\b")
 _LEARN_BATCH_MAX_CHARS = 16000
 _LEARN_MAX_BATCHES_PER_RUN = 5
 AI_MEMORY_SWEEP_MIN_MESSAGES = 25
 AI_MEMORY_PRE_PURGE_MIN_MESSAGES = 5
 
-# Fast in-memory cache of chat_id -> allowed free-chat thread_id
+# Fast in-memory caches of chat_id -> allowed free-chat / English thread_id
 _allowed_topic_cache: dict[int, int] = {}
+_english_topic_cache: dict[int, int] = {}
 
 
 def reset_ai_memory_caches() -> None:
     """Clear cached allowed-topic bindings (useful for test isolation)."""
     _allowed_topic_cache.clear()
+    _english_topic_cache.clear()
 
 
 def _normalize_topic_label(name: str | None) -> str:
@@ -46,6 +50,16 @@ def is_free_chat_topic_name(name: str | None) -> bool:
     if not norm:
         return False
     return any(kw in norm for kw in _FREE_CHAT_KEYWORDS)
+
+
+def is_english_chat_topic_name(name: str | None) -> bool:
+    """Return True if topic name matches the English practice topic."""
+    norm = _normalize_topic_label(name)
+    if not norm:
+        return False
+    if any(kw in norm for kw in _ENGLISH_CHAT_KEYWORDS):
+        return True
+    return bool(_ENGLISH_WORD_RE.search(norm))
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -147,38 +161,138 @@ async def bind_memory_source_topic(
     return src
 
 
-async def is_allowed_ai_chat_topic(chat_id: int, thread_id: int) -> bool:
-    """Return True ONLY when thread_id matches the group's free-chat ('گفتگوی آزاد') / bound topic."""
-    cached_tid = _allowed_topic_cache.get(chat_id)
-    if cached_tid is not None:
-        return cached_tid == int(thread_id)
+async def ensure_english_topic_for_group(chat_id: int) -> dict[str, Any] | None:
+    """Return manually bound or auto-detected English topic info for chat_id, if any."""
+    bound_tid = await repository.get_ai_english_topic_binding(chat_id)
+    if bound_tid is not None:
+        topic_name = await repository.get_topic_name(chat_id, bound_tid)
+        return {
+            "chat_id": chat_id,
+            "thread_id": int(bound_tid),
+            "topic_name": topic_name,
+            "manual": True,
+        }
 
-    source = await ensure_memory_source_for_group(chat_id)
-    if source is not None:
-        bound_tid = int(source["thread_id"])
-        _allowed_topic_cache[chat_id] = bound_tid
-        return bound_tid == int(thread_id)
+    en_topic = await repository.find_english_chat_topic(chat_id)
+    if en_topic is None:
+        return None
+    return {
+        "chat_id": chat_id,
+        "thread_id": int(en_topic["thread_id"]),
+        "topic_name": en_topic.get("name"),
+        "manual": False,
+    }
 
-    return False
+
+async def bind_english_chat_topic(
+    chat_id: int,
+    thread_id: int,
+    topic_name: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly bind a group topic as the strict English-only AI chat topic."""
+    resolved_name = topic_name or await repository.get_topic_name(chat_id, thread_id)
+    if not resolved_name:
+        resolved_name = "عمومی" if thread_id == 1 else f"تاپیک {thread_id}"
+    await repository.set_ai_english_topic_binding(chat_id, int(thread_id))
+    _english_topic_cache[chat_id] = int(thread_id)
+    return {
+        "chat_id": chat_id,
+        "thread_id": int(thread_id),
+        "topic_name": resolved_name,
+    }
+
+
+async def resolve_ai_chat_topic_mode(
+    chat_id: int,
+    thread_id: int,
+    *,
+    topic_name_hint: str | None = None,
+) -> Literal["free_chat", "english"] | None:
+    """Return 'english', 'free_chat', or None if thread_id is not an allowed AI chat topic."""
+    tid = int(thread_id)
+
+    # 1. Check English topic (cache -> DB binding/auto-detect -> live hint/topics row)
+    cached_en = _english_topic_cache.get(chat_id)
+    if cached_en is not None and cached_en == tid:
+        return "english"
+    if cached_en is None:
+        en_src = await ensure_english_topic_for_group(chat_id)
+        if en_src is not None:
+            en_tid = int(en_src["thread_id"])
+            _english_topic_cache[chat_id] = en_tid
+            if en_tid == tid:
+                return "english"
+
+    if topic_name_hint and is_english_chat_topic_name(topic_name_hint):
+        manual_tid = await repository.get_ai_english_topic_binding(chat_id)
+        if manual_tid is None or manual_tid == tid:
+            _english_topic_cache[chat_id] = tid
+            return "english"
+
+    if _english_topic_cache.get(chat_id) is None:
+        db_name = await repository.get_topic_name(chat_id, tid)
+        if is_english_chat_topic_name(db_name):
+            _english_topic_cache[chat_id] = tid
+            return "english"
+
+    # 2. Check free-chat topic (cache -> memory source/auto-detect -> live hint)
+    cached_free = _allowed_topic_cache.get(chat_id)
+    if cached_free is not None:
+        if cached_free == tid:
+            return "free_chat"
+    else:
+        source = await ensure_memory_source_for_group(chat_id)
+        if source is not None:
+            bound_tid = int(source["thread_id"])
+            _allowed_topic_cache[chat_id] = bound_tid
+            if bound_tid == tid:
+                return "free_chat"
+        elif topic_name_hint and is_free_chat_topic_name(topic_name_hint):
+            await repository.upsert_ai_memory_source(
+                chat_id=chat_id,
+                thread_id=tid,
+                topic_name=topic_name_hint,
+            )
+            _allowed_topic_cache[chat_id] = tid
+            return "free_chat"
+
+    return None
+
+
+async def is_allowed_ai_chat_topic(
+    chat_id: int,
+    thread_id: int,
+    *,
+    topic_name_hint: str | None = None,
+) -> bool:
+    """Return True ONLY when thread_id matches the group's free-chat or English practice topic."""
+    return (await resolve_ai_chat_topic_mode(chat_id, thread_id, topic_name_hint=topic_name_hint)) is not None
 
 
 def format_recent_group_messages(
     messages: list[dict[str, Any]],
     max_chars: int = 1300,
+    *,
+    language: str = "fa",
 ) -> str:
     """Format recent DB messages chronologically in Tehran time within max_chars."""
     if not messages:
         return ""
     tz_name = get_settings().TIMEZONE
+    is_en = language == "en"
+    default_sender = "User" if is_en else "کاربر"
     lines: list[str] = []
     for msg in messages:
         text = re.sub(r"\s+", " ", (msg.get("text") or "").strip())
         if not text:
             continue
         hhmm = _format_tehran_hhmm(msg.get("created_at"), tz_name)
-        sender = (msg.get("sender_name") or "کاربر").strip()
+        sender = (msg.get("sender_name") or default_sender).strip()
         reply_name = (msg.get("reply_to_name") or "").strip()
-        reply_part = f" (در پاسخ به {reply_name})" if reply_name else ""
+        if reply_name:
+            reply_part = f" (replying to {reply_name})" if is_en else f" (در پاسخ به {reply_name})"
+        else:
+            reply_part = ""
         lines.append(f"[{hhmm}] {sender}{reply_part}: {text[:180]}")
 
     if not lines:
@@ -203,6 +317,7 @@ async def build_live_and_learned_context(
     thread_id: int,
     chat_type: str,
     speaker_user_id: int | None,
+    language: str = "fa",
 ) -> dict[str, Any]:
     """Load real-time recent messages plus persistent group and member memory for prompt injection."""
     mem_chat_id, group_title = await resolve_memory_group(chat_id, chat_type)
@@ -226,7 +341,7 @@ async def build_live_and_learned_context(
             uid = m.get("user_id")
             if isinstance(uid, int) and uid > 0 and uid not in priority_ids:
                 priority_ids.append(uid)
-        recent_text = format_recent_group_messages(recent_msgs, max_chars=1300)
+        recent_text = format_recent_group_messages(recent_msgs, max_chars=1300, language=language)
 
     group_memory = await repository.get_ai_group_memory(mem_chat_id)
     member_profiles = await repository.list_ai_member_profiles(

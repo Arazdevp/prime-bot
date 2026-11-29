@@ -12,7 +12,7 @@ from aiogram.types import Message, ReactionTypeEmoji
 from bot.config import get_settings
 from bot.database import repository
 from bot.database.db import is_db_initialized
-from bot.services.ai_memory_service import is_allowed_ai_chat_topic
+from bot.services.ai_memory_service import resolve_ai_chat_topic_mode
 from bot.utils.general_topic import resolve_thread_id
 
 logger = logging.getLogger(__name__)
@@ -775,18 +775,23 @@ def parse_ai_chat_directives(raw_text: str | None) -> ParsedAiDirectives:
     )
 
 
-def format_directive_history_placeholder(parsed: ParsedAiDirectives) -> str:
+def format_directive_history_placeholder(
+    parsed: ParsedAiDirectives,
+    *,
+    language: str = "fa",
+) -> str:
     """Format clean text saved to rolling conversation history without raw directive syntax."""
     if parsed.text:
         return parsed.text
+    is_en = language == "en"
     if parsed.media_type == "sticker":
-        return "[ارسال استیکر]"
+        return "[Sent a sticker]" if is_en else "[ارسال استیکر]"
     if parsed.media_type == "animation":
-        return "[ارسال گیف]"
+        return "[Sent a GIF]" if is_en else "[ارسال گیف]"
     if parsed.media_type == "video_note":
-        return "[ارسال ویدیو مسیج]"
+        return "[Sent a video note]" if is_en else "[ارسال ویدیو مسیج]"
     if parsed.reaction:
-        return f"[واکنش {parsed.reaction}]"
+        return f"[Reacted {parsed.reaction}]" if is_en else f"[واکنش {parsed.reaction}]"
     return ""
 
 
@@ -878,7 +883,7 @@ async def maybe_capture_ai_chat_media(message: Message) -> bool:
         return False
 
     thread_id = resolve_thread_id(message)
-    if not await is_allowed_ai_chat_topic(chat.id, thread_id):
+    if await resolve_ai_chat_topic_mode(chat.id, thread_id) != "free_chat":
         return False
 
     mood = infer_mood_from_emoji(media.get("emoji"))

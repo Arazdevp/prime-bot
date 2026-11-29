@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone, timedelta
 import json
+import re
 from typing import Any
 import aiosqlite
 from bot.database.db import get_db, get_write_lock
@@ -2360,6 +2361,9 @@ async def count_messages_after_id(
     return int(row["cnt"]) if row else 0
 
 
+_ENGLISH_TOPIC_WORD_RE = re.compile(r"\benglish\b")
+
+
 async def find_free_chat_topic(chat_id: int) -> dict[str, Any] | None:
     """Find the group's free-chat / Hub topic row from the topics table."""
     conn = get_db()
@@ -2374,6 +2378,51 @@ async def find_free_chat_topic(chat_id: int) -> dict[str, Any] | None:
         if "گفتگوی آزاد" in norm or "گفتگو آزاد" in norm or "the hub" in norm:
             return dict(r)
     return None
+
+
+async def find_english_chat_topic(chat_id: int) -> dict[str, Any] | None:
+    """Find the group's English practice topic row from the topics table."""
+    conn = get_db()
+    cursor = await conn.execute(
+        "SELECT chat_id, thread_id, name, is_active, updated_at FROM topics WHERE chat_id = ?;",
+        (chat_id,),
+    )
+    rows = await cursor.fetchall()
+    for r in rows:
+        raw_name = str(r["name"] or "")
+        norm = re.sub(
+            r"\s+",
+            " ",
+            raw_name.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " "),
+        ).strip().lower()
+        if "زبان انگلیسی" in norm or "انگلیسی" in norm or _ENGLISH_TOPIC_WORD_RE.search(norm):
+            return dict(r)
+    return None
+
+
+async def get_ai_english_topic_binding(chat_id: int) -> int | None:
+    """Return manually bound English AI chat thread_id for chat_id, or None if unset."""
+    val = await get_meta_value(f"ai_chat_english_topic:{int(chat_id)}")
+    if val is None:
+        return None
+    try:
+        parsed = int(val.strip())
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+async def set_ai_english_topic_binding(chat_id: int, thread_id: int | None) -> None:
+    """Persist or clear manual English AI chat thread_id binding in meta settings."""
+    key = f"ai_chat_english_topic:{int(chat_id)}"
+    if thread_id is None:
+        conn = get_db()
+        lock = get_write_lock()
+        async with lock:
+            await conn.execute("DELETE FROM meta WHERE key = ?;", (key,))
+            await conn.commit()
+        return
+    await set_meta_value(key, str(int(thread_id)))
 
 
 async def upsert_ai_memory_source(

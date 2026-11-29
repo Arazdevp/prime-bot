@@ -177,6 +177,7 @@ Observed forum supergroup structure and member behavior:
 10. **`Daily dose | آموزش روزانه`** — Daily educational clips and bite-sized lessons.
 11. **`Goals & Challenges | چالش‌ها و اهداف`** — Multi-day personal accountability and streak challenges (e.g., `"روزه ۹ از چالش 37 روزه"`).
 12. **`Ideaz | ایده ها`** — Member suggestions for improving the Hills platform (e.g., adding personal notes beneath course videos).
+13. **`English | زبان انگلیسی`** — English-only practice and peer-correction topic where AI chat runs in strict casual/colloquial English-expert mode (slang + abbreviations allowed, zero Persian output).
 
 ### Current Integration Boundaries & Next-Step Context
 - **Ephemeral Message Lifecycle:** `run_summary_for_topic` (`bot/scheduler/jobs.py`) deletes source messages and the completed `summaries` row immediately after all summary parts are delivered (`mark_summarized=True`), so the bot currently has no persistent multi-day summary/Q&A/Wins archive.

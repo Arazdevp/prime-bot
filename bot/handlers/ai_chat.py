@@ -72,10 +72,12 @@ from bot.services.ai_media_reaction_service import (
     should_reply_with_media_to_media,
 )
 from bot.services.ai_memory_service import (
+    bind_english_chat_topic,
     bind_memory_source_topic,
+    ensure_english_topic_for_group,
     ensure_memory_source_for_group,
-    is_allowed_ai_chat_topic,
     learn_from_topic_messages,
+    resolve_ai_chat_topic_mode,
     resolve_memory_group,
 )
 from bot.services.ai_vision_service import (
@@ -170,7 +172,11 @@ def _parse_manage_arg(raw_text: str | None) -> tuple[bool | None, str | None, st
     if cmd in ("gemini", "google", "aistudio"):
         return None, "gemini", None, ""
     if cmd in ("bind", "اتصال"):
+        if rest.lower() in ("en", "english", "انگلیسی"):
+            return None, None, "bind_en", ""
         return None, None, "bind", ""
+    if cmd in ("bind_en", "bind-en", "binden"):
+        return None, None, "bind_en", ""
     if cmd in ("learn", "یادگیری"):
         return None, None, "learn", ""
     if cmd in ("memory", "mem", "حافظه"):
@@ -494,12 +500,17 @@ async def render_manage_ai_panel(
 
     mem_chat_id, _ = await resolve_memory_group(chat_id, chat_type)
     source_label = "پیدا نشد (داخل گفتگوی آزاد <code>/manage_ai bind</code> بزن)"
+    en_source_label = "تشخیص خودکار (یا <code>/manage_ai bind_en</code> داخل تاپیک انگلیسی)"
     learned_count = 0
     if mem_chat_id is not None:
         source = await ensure_memory_source_for_group(mem_chat_id)
         if source:
             src_name = source.get("topic_name") or f"تاپیک {source['thread_id']}"
             source_label = f"<b>{escape_html(src_name)}</b>"
+        en_topic = await ensure_english_topic_for_group(mem_chat_id)
+        if en_topic:
+            en_name = en_topic.get("topic_name") or f"تاپیک {en_topic['thread_id']}"
+            en_source_label = f"<b>{escape_html(en_name)}</b>"
         learned_count = await repository.count_ai_member_profiles(mem_chat_id)
 
     limit_count = get_effective_ai_chat_user_limit()
@@ -508,7 +519,7 @@ async def render_manage_ai_panel(
     provider_label = format_ai_provider_label(settings, for_chat=True, provider=provider)
     quota_summary = _format_quota_summary(limit_count, window_hours)
     access_badge = (
-        f"👥 <b>همه اعضای گفتگوی آزاد</b> ({quota_summary} | مدیر نامحدود)"
+        f"👥 <b>همه اعضای گفتگوی آزاد و زبان انگلیسی</b> ({quota_summary} | مدیر نامحدود)"
         if access_mode == "public"
         else "🔒 <b>فقط مدیر ربات</b>"
     )
@@ -518,7 +529,7 @@ async def render_manage_ai_panel(
     else:
         active_model = settings.AI_CHAT_MODEL
     key_badge = _format_key_status(settings, provider)
-    prompt_badge = "✏️ سفارشی" if custom_prompt else "🇮🇷 پیش‌فرض (لحن طبیعی ایرانی)"
+    prompt_badge = "✏️ سفارشی" if custom_prompt else "🇮🇷 پیش‌فرض (ایرانی طبیعی | انگلیسی فقط‌انگلیسی 🇬🇧)"
     try:
         media_counts = await get_ai_chat_media_counts_cached()
     except Exception:
@@ -533,17 +544,18 @@ async def render_manage_ai_panel(
         f"• وضعیت فعلی: {status_badge}\n"
         f"• سرویس فعال: 🔌 <b>{escape_html(provider_label)}</b>\n"
         f"• سطح دسترسی: {access_badge}\n"
-        "• محدوده گروه: 📍 <b>فقط تاپیک گفتگوی آزاد</b>\n"
+        "• محدوده گروه: 📍 <b>گفتگوی آزاد (فارسی) + زبان انگلیسی (🇬🇧 فقط انگلیسی)</b>\n"
         f"• مدل گفتگو: <code>{escape_html(active_model)}</code>\n"
         f"• کلید API: {key_badge}\n"
         f"• پرامپت فعال: {prompt_badge}\n"
         f"• تاپیک یادگیری: 📚 {source_label}\n"
+        f"• تاپیک زبان انگلیسی: 🇬🇧 {en_source_label}\n"
         f"• بانک رسانه: 🎭 استیکر <b>{media_counts.get('sticker', 0)}</b> | گیف <b>{media_counts.get('animation', 0)}</b> | ویدیومسیج <b>{media_counts.get('video_note', 0)}</b> | بینایی: {vision_badge}\n"
         f"• حافظه بلندمدت: 👥 <b>{learned_count}</b> عضو شناخته‌شده | مکالمه‌های موقت: <b>{conv_count}</b>\n\n"
         "<b>نحوه استفاده هنگام روشن بودن:</b>\n"
-        f"• فقط در گفتگوی آزاد: روی پیام ربات <b>ریپلای</b> بزن یا با {mention_hint} صداش کن\n"
+        f"• در گفتگوی آزاد یا زبان انگلیسی: روی پیام ربات <b>ریپلای</b> بزن یا با {mention_hint} صداش کن\n"
         "• در پیوی: فقط مدیر ربات\n"
-        "• میانبر سریع: <code>/manage_ai on</code> | <code>off</code> | <code>9router</code> | <code>gemini</code> | <code>quota</code> | <code>media</code> | <code>bind</code> | <code>learn</code> | <code>memory</code>"
+        "• میانبر سریع: <code>/manage_ai on</code> | <code>off</code> | <code>9router</code> | <code>gemini</code> | <code>quota</code> | <code>media</code> | <code>bind</code> | <code>bind_en</code> | <code>learn</code> | <code>memory</code>"
     )
     kb = build_manage_ai_kb(
         enabled=enabled,
@@ -597,6 +609,13 @@ async def cmd_manage_ai(message: Message, bot: Bot, state: FSMContext) -> None:
             tid = resolve_thread_id(message)
             src = await bind_memory_source_topic(chat_id, tid)
             notice = f"✅ تاپیک <b>«{escape_html(src.get('topic_name') or str(tid))}»</b> برای یادگیری شخصیت اعضا متصل شد.\n\n"
+    elif sub_action == "bind_en":
+        if chat_type == "private" or chat_id is None:
+            notice = "⚠️ دستور <code>/manage_ai bind_en</code> رو باید داخل خودِ تاپیک زبان انگلیسی بزنی.\n\n"
+        else:
+            tid = resolve_thread_id(message)
+            src = await bind_english_chat_topic(chat_id, tid)
+            notice = f"✅ تاپیک <b>«{escape_html(src.get('topic_name') or str(tid))}»</b> به‌عنوان تاپیک <b>فقط انگلیسی 🇬🇧</b> متصل شد.\n\n"
     elif sub_action == "learn":
         try:
             ok_learn, learn_msg = await _run_manual_memory_learn(chat_id, chat_type)
@@ -1166,8 +1185,22 @@ async def on_chat_media_upload(message: Message, bot: Bot, state: FSMContext) ->
     )
 
 
+def _extract_topic_name_hint(message: Message) -> str | None:
+    """Safely extract forum topic name from reply_to_message.forum_topic_created if present."""
+    reply = getattr(message, "reply_to_message", None)
+    if reply is None:
+        return None
+    ftc = getattr(reply, "forum_topic_created", None)
+    if ftc is None:
+        return None
+    raw_name = getattr(ftc, "name", None)
+    if isinstance(raw_name, str) and raw_name.strip():
+        return raw_name.strip()
+    return None
+
+
 class AiChatTriggerFilter(Filter):
-    """Allow interactive AI chat in PV (owner-only) or in the free-chat group topic when addressed."""
+    """Allow interactive AI chat in PV (owner-only) or allowed group topics when addressed."""
 
     async def __call__(self, message: Message, bot: Bot) -> bool:
         if not is_ai_chat_enabled_cached():
@@ -1203,7 +1236,20 @@ class AiChatTriggerFilter(Filter):
                 return False
 
             thread_id = resolve_thread_id(message)
-            if not await is_allowed_ai_chat_topic(message.chat.id, thread_id):
+            topic_name_hint = _extract_topic_name_hint(message)
+            if topic_name_hint:
+                try:
+                    existing_name = await repository.get_topic_name(message.chat.id, thread_id)
+                    if existing_name != topic_name_hint:
+                        await repository.upsert_topic(message.chat.id, thread_id, name=topic_name_hint)
+                except Exception:
+                    pass
+
+            if await resolve_ai_chat_topic_mode(
+                message.chat.id,
+                thread_id,
+                topic_name_hint=topic_name_hint,
+            ) is None:
                 return False
 
             bot_id, bot_username = await ensure_ai_bot_identity(bot)
@@ -1214,7 +1260,7 @@ class AiChatTriggerFilter(Filter):
 
 @router.message(StateFilter(default_state), AiChatTriggerFilter())
 async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
-    """Respond naturally in Iranian Persian with zero-token reactions and sticker/GIF/video_note replies."""
+    """Respond naturally (Persian in Hub/PV, strict casual English in English topic)."""
     chat = message.chat
     user = message.from_user
     if chat is None or user is None:
@@ -1223,6 +1269,13 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
     is_group = chat.type != "private"
     thread_id = resolve_thread_id(message) if is_group else 0
     send_thread_id = to_send_thread_id(thread_id) if is_group else None
+    topic_name_hint = _extract_topic_name_hint(message) if is_group else None
+    topic_mode = (
+        (await resolve_ai_chat_topic_mode(chat.id, thread_id, topic_name_hint=topic_name_hint) or "free_chat")
+        if is_group
+        else "free_chat"
+    )
+    is_english = topic_mode == "english"
 
     _, bot_username = await ensure_ai_bot_identity(bot)
     raw_text = (message.text or message.caption or "").strip()
@@ -1236,8 +1289,8 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
         and incoming_media["media_type"] == "animation"
     )
 
-    # Best-effort passive capture if group user addressed the bot with a sticker/GIF
-    if is_group and incoming_media is not None:
+    # Best-effort passive capture only in free-chat topic (never pollute media bank from English topic)
+    if is_group and not is_english and incoming_media is not None:
         try:
             await maybe_capture_ai_chat_media(message)
         except Exception:
@@ -1254,6 +1307,9 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
         else:
             react_emoji = "👍"
         await send_ai_reaction(bot, chat.id, message.message_id, react_emoji)
+
+        if is_english:
+            return
 
         try:
             media_counts = await get_ai_chat_media_counts_cached()
@@ -1288,27 +1344,28 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
         await send_ai_reaction(bot, chat.id, message.message_id, zero_token_react)
         return
 
-    # 3. Zero-token fast-path for explicit sticker / GIF / video_note requests
-    requested_media = detect_explicit_media_request(stripped_text)
-    if requested_media is not None:
-        sent = await send_ai_chat_media_reply(
-            bot,
-            chat_id=chat.id,
-            thread_id=thread_id,
-            send_thread_id=send_thread_id,
-            media_type=requested_media,
-            mood="general",
-            reply_to_message_id=message.message_id if is_group else None,
-        )
-        if not sent:
-            media_label = {"sticker": "استیکر", "animation": "گیف", "video_note": "ویدیومسیج"}.get(
-                requested_media, "رسانه"
+    # 3. Zero-token fast-path for explicit sticker / GIF / video_note requests (free_chat only)
+    if not is_english:
+        requested_media = detect_explicit_media_request(stripped_text)
+        if requested_media is not None:
+            sent = await send_ai_chat_media_reply(
+                bot,
+                chat_id=chat.id,
+                thread_id=thread_id,
+                send_thread_id=send_thread_id,
+                media_type=requested_media,
+                mood="general",
+                reply_to_message_id=message.message_id if is_group else None,
             )
-            empty_msg = f"هنوز {media_label}ی توی بانکم ذخیره نشده 😅"
-            if is_global_admin(user.id):
-                empty_msg += "\n💡 از <code>/manage_ai media</code> می‌تونی اضافه کنی."
-            await _send_in_context(message, empty_msg, bot=bot)
-        return
+            if not sent:
+                media_label = {"sticker": "استیکر", "animation": "گیف", "video_note": "ویدیومسیج"}.get(
+                    requested_media, "رسانه"
+                )
+                empty_msg = f"هنوز {media_label}ی توی بانکم ذخیره نشده 😅"
+                if is_global_admin(user.id):
+                    empty_msg += "\n💡 از <code>/manage_ai media</code> می‌تونی اضافه کنی."
+                await _send_in_context(message, empty_msg, bot=bot)
+            return
 
     # Pre-extract bare GIF/photo attachment before consuming quota so download failures stay zero-token
     pre_vis_att: dict[str, str] | None = None
@@ -1319,6 +1376,7 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
             message,
             provider=get_effective_ai_chat_provider(),
             include_reply=False,
+            language="en" if is_english else "fa",
         )
         if pre_vis_att is None:
             await _reply_bare_media_zero_token(incoming_media)
@@ -1332,11 +1390,20 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
             limit_count = get_effective_ai_chat_user_limit()
             window_hours = max(1, int(getattr(settings, "AI_CHAT_USER_LIMIT_WINDOW_SECONDS", 7200)) // 3600)
             if limit_count == 0 or wait_mins < 0:
-                notice_text = "🔒 سهمیه چت کاربران معمولی فعلاً توسط مدیر بسته شده."
+                notice_text = (
+                    "🔒 Regular chat quota is currently paused by the admin."
+                    if is_english
+                    else "🔒 سهمیه چت کاربران معمولی فعلاً توسط مدیر بسته شده."
+                )
             else:
                 notice_text = (
-                    f"⏳ سهمیه چت تو ({limit_count} پیام در هر {window_hours} ساعت) فعلاً پر شده رفیق! "
-                    f"حدود <b>{wait_mins} دقیقه</b> دیگه دوباره می‌تونی باهام حرف بزنی."
+                    f"⏳ ngl you've hit your chat limit ({limit_count} msgs / {window_hours}h) for now! "
+                    f"Give it about <b>{wait_mins} min</b> and we're back."
+                    if is_english
+                    else (
+                        f"⏳ سهمیه چت تو ({limit_count} پیام در هر {window_hours} ساعت) فعلاً پر شده رفیق! "
+                        f"حدود <b>{wait_mins} دقیقه</b> دیگه دوباره می‌تونی باهام حرف بزنی."
+                    )
                 )
             try:
                 await bot.send_message(
@@ -1354,14 +1421,14 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
     if stripped_text:
         user_text = stripped_text
     elif is_bare_gif:
-        user_text = "[کاربر یک گیف فرستاد]"
+        user_text = "[User sent a GIF]" if is_english else "[کاربر یک گیف فرستاد]"
     elif is_bare_photo:
-        user_text = "[کاربر یک عکس فرستاد]"
+        user_text = "[User sent a photo]" if is_english else "[کاربر یک عکس فرستاد]"
     else:
-        user_text = "سلام"
+        user_text = "hey" if is_english else "سلام"
 
-    topic_name: str | None = None
-    if is_group:
+    topic_name: str | None = topic_name_hint
+    if is_group and not topic_name:
         try:
             topic_name = await repository.get_topic_name(chat.id, thread_id)
         except Exception:
@@ -1374,7 +1441,8 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
         if reply_raw:
             reply_context = reply_raw[:160]
 
-    speaker_name = (user.first_name or user.full_name or "دوست عزیز").strip() or "دوست عزیز"
+    default_speaker = "friend" if is_english else "دوست عزیز"
+    speaker_name = (user.first_name or user.full_name or default_speaker).strip() or default_speaker
 
     attachments: list[dict[str, str]] = []
     profile_context: str | None = None
@@ -1415,7 +1483,11 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
                     except Exception:
                         pass
             try:
-                prof_data = await fetch_user_profile_context(bot, target_user_obj)
+                prof_data = await fetch_user_profile_context(
+                    bot,
+                    target_user_obj,
+                    language="en" if is_english else "fa",
+                )
                 profile_context = prof_data.get("context_text")
                 if prof_data.get("attachment"):
                     attachments.append(prof_data["attachment"])
@@ -1427,6 +1499,7 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
             message,
             provider=get_effective_ai_chat_provider(),
             include_reply=not wants_profile,
+            language="en" if is_english else "fa",
         )
         if vis_att is not None:
             attachments.append(vis_att)
@@ -1459,26 +1532,40 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
             speaker_user_id=user.id,
             topic_name=topic_name,
             reply_context=reply_context,
+            topic_mode=topic_mode,
             **extra_gen_kwargs,
         )
     except ValueError as exc:
         refund_user_quota(user.id)
         logger.warning("AI chat configuration error: %s", exc)
+        cfg_err_text = (
+            f"⚠️ AI service config/key is incomplete rn: <code>{escape_html(str(exc))}</code>"
+            if is_english
+            else f"⚠️ تنظیمات کلید/مدل برای سرویس فعلی کامل نیست: <code>{escape_html(str(exc))}</code>"
+        )
         await _send_in_context(
             message,
-            f"⚠️ تنظیمات کلید/مدل برای سرویس فعلی کامل نیست: <code>{escape_html(str(exc))}</code>",
+            cfg_err_text,
             bot=bot,
         )
         return
     except LLMError as exc:
         refund_user_quota(user.id)
         logger.warning("AI chat LLMError for chat %s [status=%s]: %s", chat.id, exc.status_code, exc)
-        err_text = "الان به سرویس هوش مصنوعی وصل نشدم 😅 یه چند لحظه دیگه دوباره پیام بده."
-        if is_global_admin(user.id):
-            safe_err = _format_safe_llm_error(exc)
-            err_text += f"\n\n🔍 <b>علت خطا:</b> <code>{escape_html(safe_err)}</code>"
-            if "location is not supported" in safe_err.lower():
-                err_text += "\n💡 آی‌پی سرور در Google AI Studio محدود است؛ از <code>/manage_ai 9router</code> (یا <code>/manage_ai openai</code>) استفاده کن."
+        if is_english:
+            err_text = "ugh couldn't reach the AI service rn 😅 give it a sec and try again."
+            if is_global_admin(user.id):
+                safe_err = _format_safe_llm_error(exc)
+                err_text += f"\n\n🔍 <b>Error:</b> <code>{escape_html(safe_err)}</code>"
+                if "location is not supported" in safe_err.lower():
+                    err_text += "\n💡 Server IP is geo-blocked on Google AI Studio; switch via <code>/manage_ai 9router</code> (or <code>/manage_ai openai</code>)."
+        else:
+            err_text = "الان به سرویس هوش مصنوعی وصل نشدم 😅 یه چند لحظه دیگه دوباره پیام بده."
+            if is_global_admin(user.id):
+                safe_err = _format_safe_llm_error(exc)
+                err_text += f"\n\n🔍 <b>علت خطا:</b> <code>{escape_html(safe_err)}</code>"
+                if "location is not supported" in safe_err.lower():
+                    err_text += "\n💡 آی‌پی سرور در Google AI Studio محدود است؛ از <code>/manage_ai 9router</code> (یا <code>/manage_ai openai</code>) استفاده کن."
         await _send_in_context(
             message,
             err_text,
@@ -1490,13 +1577,17 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
         logger.error("Unexpected error in AI chat handler: %s", exc, exc_info=True)
         await _send_in_context(
             message,
-            "یه مشکل غیرمنتظره موقع جواب دادن پیش اومد 😅 دوباره امتحان کن.",
+            (
+                "welp something unexpected broke while replying 😅 try again in a bit."
+                if is_english
+                else "یه مشکل غیرمنتظره موقع جواب دادن پیش اومد 😅 دوباره امتحان کن."
+            ),
             bot=bot,
         )
         return
 
     parsed = parse_ai_chat_directives(reply_html)
-    if parsed.reaction and not parsed.text and not parsed.media_type:
+    if parsed.reaction and not parsed.text and (not parsed.media_type or is_english):
         await send_ai_reaction(bot, chat.id, message.message_id, parsed.reaction)
         return
 
@@ -1539,7 +1630,7 @@ async def handle_ai_chat_message(message: Message, bot: Bot) -> None:
                     logger.error("Failed sending AI chat reply to %s: %s", chat.id, exc)
                     break
 
-    if parsed.media_type:
+    if parsed.media_type and not is_english:
         sent_media = await send_ai_chat_media_reply(
             bot,
             chat_id=chat.id,

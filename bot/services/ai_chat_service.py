@@ -32,13 +32,30 @@ from bot.services.ai_vision_service import init_ai_vision_state, reset_ai_vision
 from bot.services.llm_client import GeminiClient, LLMError, OpenAIClient, get_ai_chat_client
 from bot.services.summarizer import sanitize_telegram_html
 from bot.services.timer_service import get_bot_username
-from bot.texts.ai_chat_texts import DEFAULT_AI_CHAT_SYSTEM_PROMPT, build_runtime_system_prompt
+from bot.texts.ai_chat_texts import (
+    DEFAULT_AI_CHAT_SYSTEM_PROMPT,
+    DEFAULT_ENGLISH_AI_CHAT_SYSTEM_PROMPT,
+    ENGLISH_ONLY_CUSTOM_PROMPT_OVERRIDE,
+    build_runtime_system_prompt,
+)
 from bot.utils.html_utils import escape_html
 from bot.utils.retry import async_retry
 
 logger = logging.getLogger(__name__)
 
 CONVERSATION_IDLE_TTL_SECONDS = 7200.0  # 2 hours
+_PERSIAN_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+ENGLISH_ONLY_FALLBACK_REPLY = (
+    "ngl I almost slipped up there lol — strictly English-only in this topic! "
+    "Hit me with that in English and I gotchu."
+)
+
+
+def contains_persian_script(text: str | None) -> bool:
+    """Return True if text contains any Persian/Arabic script characters."""
+    if not text:
+        return False
+    return bool(_PERSIAN_ARABIC_SCRIPT_RE.search(text))
 
 
 @dataclass
@@ -381,12 +398,14 @@ async def generate_ai_chat_reply(
     attachments: list[dict[str, str]] | None = None,
     profile_context: str | None = None,
     visual_context_note: str | None = None,
+    topic_mode: str = "free_chat",
     client: GeminiClient | OpenAIClient | None = None,
 ) -> str:
-    """Generate a natural Iranian Persian conversational reply and update rolling memory."""
+    """Generate a natural conversational reply (Persian or strict English-only) and update rolling memory."""
     settings = get_settings()
     provider = get_effective_ai_chat_provider()
     active_client = client or get_ai_chat_client(settings, provider=provider)
+    is_english = topic_mode == "english"
     key = (chat_id, thread_id)
     lock = _get_conv_lock(key)
 
@@ -398,9 +417,13 @@ async def generate_ai_chat_reply(
 
         prompt_input = user_text.strip()
         if reply_context and reply_context.strip():
-            prompt_input = f"[در پاسخ به پیام قبلی: «{reply_context.strip()}»]\n{prompt_input}"
+            if is_english:
+                prompt_input = f'[Replying to previous message: "{reply_context.strip()}"]\n{prompt_input}'
+            else:
+                prompt_input = f"[در پاسخ به پیام قبلی: «{reply_context.strip()}»]\n{prompt_input}"
         if chat_type != "private":
-            clean_speaker = (speaker_name or "عضو").strip() or "عضو"
+            default_speaker = "Member" if is_english else "عضو"
+            clean_speaker = (speaker_name or default_speaker).strip() or default_speaker
             prompt_input = f"{clean_speaker}: {prompt_input}"
 
         history_limit = max(2, int(settings.AI_CHAT_HISTORY_LIMIT))
@@ -413,7 +436,13 @@ async def generate_ai_chat_reply(
         )
 
         custom_prompt = await repository.get_ai_chat_custom_prompt()
-        base_prompt = custom_prompt or DEFAULT_AI_CHAT_SYSTEM_PROMPT
+        if is_english:
+            if custom_prompt:
+                base_prompt = f"{custom_prompt.strip()}\n\n{ENGLISH_ONLY_CUSTOM_PROMPT_OVERRIDE}"
+            else:
+                base_prompt = DEFAULT_ENGLISH_AI_CHAT_SYSTEM_PROMPT
+        else:
+            base_prompt = custom_prompt or DEFAULT_AI_CHAT_SYSTEM_PROMPT
 
         mem_ctx: dict = {}
         try:
@@ -422,16 +451,20 @@ async def generate_ai_chat_reply(
                 thread_id=thread_id,
                 chat_type=chat_type,
                 speaker_user_id=speaker_user_id,
+                language="en" if is_english else "fa",
             )
         except Exception as ctx_exc:
             logger.debug("Skipping live/learned context injection due to error: %s", ctx_exc)
 
-        media_counts: dict[str, int] = {}
-        try:
-            media_counts = await get_ai_chat_media_counts_cached()
-        except Exception as media_exc:
-            logger.debug("Skipping AI chat media availability lookup: %s", media_exc)
-        available_media_types = [k for k, v in media_counts.items() if v > 0]
+        if is_english:
+            available_media_types: list[str] = []
+        else:
+            media_counts: dict[str, int] = {}
+            try:
+                media_counts = await get_ai_chat_media_counts_cached()
+            except Exception as media_exc:
+                logger.debug("Skipping AI chat media availability lookup: %s", media_exc)
+            available_media_types = [k for k, v in media_counts.items() if v > 0]
 
         runtime_system = build_runtime_system_prompt(
             base_prompt,
@@ -445,45 +478,49 @@ async def generate_ai_chat_reply(
             available_media_types=available_media_types,
             profile_context=profile_context,
             visual_context_note=visual_context_note,
+            topic_mode=topic_mode,
         )
 
-        raw_reply: str | None = None
-        if isinstance(active_client, OpenAIClient):
-            _, _, primary_model, _ = resolve_openai_compat_config(settings, for_chat=True, provider=provider)
-            fallbacks = resolve_openai_chat_fallback_models(settings)
-            candidate_models: list[str] = []
-            for candidate in [primary_model, *fallbacks]:
-                cleaned = str(candidate or "").strip()
-                if cleaned and cleaned not in candidate_models:
-                    candidate_models.append(cleaned)
+        async def _call_chat_with_fallback(
+            turns: list[dict[str, Any]],
+            *,
+            temperature: float,
+        ) -> str:
+            if isinstance(active_client, OpenAIClient):
+                _, _, primary_model, _ = resolve_openai_compat_config(settings, for_chat=True, provider=provider)
+                fallbacks = resolve_openai_chat_fallback_models(settings)
+                candidate_models: list[str] = []
+                for candidate in [primary_model, *fallbacks]:
+                    cleaned = str(candidate or "").strip()
+                    if cleaned and cleaned not in candidate_models:
+                        candidate_models.append(cleaned)
 
-            if len(candidate_models) <= 1:
-                target_model = candidate_models[0] if candidate_models else None
-                raw_reply = await async_retry(
-                    lambda: active_client.generate_chat(
-                        system_prompt=runtime_system,
-                        messages=pending_turns,
-                        temperature=settings.AI_CHAT_TEMPERATURE,
-                        max_output_tokens=settings.AI_CHAT_MAX_OUTPUT_TOKENS,
-                        model=target_model,
-                    ),
-                    retries=1,
-                )
-            else:
+                if len(candidate_models) <= 1:
+                    target_model = candidate_models[0] if candidate_models else None
+                    return await async_retry(
+                        lambda: active_client.generate_chat(
+                            system_prompt=runtime_system,
+                            messages=turns,
+                            temperature=temperature,
+                            max_output_tokens=settings.AI_CHAT_MAX_OUTPUT_TOKENS,
+                            model=target_model,
+                        ),
+                        retries=1,
+                    )
+
                 for idx, candidate_model in enumerate(candidate_models):
                     is_last = idx == len(candidate_models) - 1
                     try:
-                        raw_reply = await async_retry(
+                        return await async_retry(
                             lambda m=candidate_model: active_client.generate_chat(
                                 system_prompt=runtime_system,
-                                messages=pending_turns,
-                                temperature=settings.AI_CHAT_TEMPERATURE,
+                                messages=turns,
+                                temperature=temperature,
                                 max_output_tokens=settings.AI_CHAT_MAX_OUTPUT_TOKENS,
                                 model=m,
                             ),
                             retries=1 if is_last else 0,
                         )
-                        break
                     except LLMError as exc:
                         if not is_last and exc.status_code in (404, 429, 503):
                             logger.warning(
@@ -493,9 +530,11 @@ async def generate_ai_chat_reply(
                             )
                             continue
                         raise
-        else:
+
+                raise LLMError("All AI chat model candidates failed", status_code=503, is_retryable=True)
+
             raw_fallbacks = getattr(settings, "AI_CHAT_FALLBACK_MODELS", None) or []
-            candidate_models: list[str] = []
+            candidate_models = []
             for candidate in [settings.AI_CHAT_MODEL, *raw_fallbacks]:
                 cleaned = str(candidate).strip()
                 if cleaned and cleaned not in candidate_models:
@@ -506,17 +545,16 @@ async def generate_ai_chat_reply(
             for idx, candidate_model in enumerate(candidate_models):
                 is_last = idx == len(candidate_models) - 1
                 try:
-                    raw_reply = await async_retry(
+                    return await async_retry(
                         lambda m=candidate_model: active_client.generate_chat(
                             system_prompt=runtime_system,
-                            messages=pending_turns,
-                            temperature=settings.AI_CHAT_TEMPERATURE,
+                            messages=turns,
+                            temperature=temperature,
                             max_output_tokens=settings.AI_CHAT_MAX_OUTPUT_TOKENS,
                             model=m,
                         ),
                         retries=1 if is_last else 0,
                     )
-                    break
                 except LLMError as exc:
                     if not is_last and exc.status_code in (404, 429, 503):
                         logger.warning(
@@ -527,10 +565,65 @@ async def generate_ai_chat_reply(
                         continue
                     raise
 
+            raise LLMError("All AI chat model candidates failed", status_code=503, is_retryable=True)
+
+        raw_reply: str | None = await _call_chat_with_fallback(
+            pending_turns,
+            temperature=settings.AI_CHAT_TEMPERATURE,
+        )
         if raw_reply is None:
             raise LLMError("All AI chat model candidates failed", status_code=503, is_retryable=True)
 
         parsed = parse_ai_chat_directives(raw_reply)
+        if is_english:
+            parsed.media_type = None
+            if parsed.text and contains_persian_script(parsed.text):
+                logger.warning(
+                    "English-only topic reply contained Persian/Arabic script (chat=%s, thread=%s); retrying rewrite.",
+                    chat_id,
+                    thread_id,
+                )
+                rewrite_turns = [
+                    *pending_turns,
+                    {"role": "model", "text": parsed.text},
+                    {
+                        "role": "user",
+                        "text": (
+                            "SYSTEM CORRECTION: Your previous draft contained Persian/Arabic script, which is strictly "
+                            "forbidden in this English-only topic. Rewrite the response in 100% natural, casual "
+                            "colloquial English (slang and abbreviations like ngl/btw/tbh are totally fine) with "
+                            "ZERO Persian/Arabic characters and ZERO Finglish."
+                        ),
+                    },
+                ]
+                try:
+                    retry_raw = await _call_chat_with_fallback(
+                        rewrite_turns,
+                        temperature=min(0.6, float(settings.AI_CHAT_TEMPERATURE)),
+                    )
+                    retry_parsed = parse_ai_chat_directives(retry_raw)
+                    retry_parsed.media_type = None
+                    if retry_parsed.text and not contains_persian_script(retry_parsed.text):
+                        parsed = retry_parsed
+                    else:
+                        parsed = ParsedAiDirectives(
+                            text=ENGLISH_ONLY_FALLBACK_REPLY,
+                            reaction=parsed.reaction,
+                            media_type=None,
+                        )
+                except Exception as retry_exc:
+                    logger.warning(
+                        "English-only corrective retry failed (chat=%s, thread=%s): %s",
+                        chat_id,
+                        thread_id,
+                        retry_exc,
+                    )
+                    parsed = ParsedAiDirectives(
+                        text=ENGLISH_ONLY_FALLBACK_REPLY,
+                        reaction=parsed.reaction,
+                        media_type=None,
+                    )
+
         sanitized_text = ""
         if parsed.text:
             sanitized_text = sanitize_telegram_html(parsed.text)
@@ -543,7 +636,8 @@ async def generate_ai_chat_reply(
                 reaction=parsed.reaction,
                 media_type=parsed.media_type,
                 media_mood=parsed.media_mood,
-            )
+            ),
+            language="en" if is_english else "fa",
         )
 
         if state is None:

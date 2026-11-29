@@ -17,7 +17,7 @@ MAX_GEMINI_GIF_MP4_BYTES = 1_200_000
 PROFILE_CACHE_TTL_SECONDS = 300.0
 
 _ai_chat_vision_enabled_cache: bool = True
-_profile_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+_profile_cache: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
 
 _PROFILE_TARGET_KEYWORDS: tuple[str, ...] = (
     "پروفایل",
@@ -88,6 +88,14 @@ _INSPECTION_ACTION_KEYWORDS: tuple[str, ...] = (
     "review",
     "score",
     "look",
+    "thoughts",
+    "opinion",
+    "vibe",
+    "describe",
+    "read",
+    "how is",
+    "how's",
+    "what about",
 )
 
 _FIRST_PERSON_CUES: tuple[str, ...] = (
@@ -269,10 +277,13 @@ async def _extract_from_single_message(
     *,
     provider: str,
     is_reply: bool,
+    language: str = "fa",
 ) -> tuple[dict[str, str] | None, str | None]:
-    """Extract a single visual attachment and descriptive Persian context note from msg."""
+    """Extract a single visual attachment and descriptive context note from msg."""
+    is_en = language == "en"
     prefix = "در پاسخ به پیامی که شامل " if is_reply else "کاربر یک "
     suffix = " بوده است" if is_reply else " فرستاده است"
+    en_prefix = "Replying to a message with " if is_reply else "The user sent "
 
     # 1. Photo
     photos = _valid_photo_list(getattr(msg, "photo", None))
@@ -281,7 +292,12 @@ async def _extract_from_single_message(
         if fid:
             att = await download_telegram_file_b64(bot, fid, fallback_mime="image/jpeg")
             if att:
-                return att, f"{prefix}عکس{suffix}؛ تصویر پیوست شده تا دقیقاً متناسب با محتوای داخل عکس جواب بدهی."
+                note = (
+                    f"{en_prefix}a photo; the image is attached so reply naturally based on what's in it."
+                    if is_en
+                    else f"{prefix}عکس{suffix}؛ تصویر پیوست شده تا دقیقاً متناسب با محتوای داخل عکس جواب بدهی."
+                )
+                return att, note
 
     # 2. GIF / Animation
     anim = getattr(msg, "animation", None)
@@ -303,10 +319,17 @@ async def _extract_from_single_message(
         if att is None and thumb_fid:
             att = await download_telegram_file_b64(bot, thumb_fid, fallback_mime="image/jpeg")
         if att is not None:
-            name_hint = f" (نام فایل: {anim_name[:60]})" if anim_name else ""
-            return att, (
-                f"{prefix}گیف (GIF){name_hint}{suffix}؛ تصویر/ویدیو آن پیوست شده تا دقیقاً متناسب با صحنه، متن و حس‌وحال گیف جواب بدهی."
-            )
+            if is_en:
+                name_hint = f" (filename: {anim_name[:60]})" if anim_name else ""
+                note = (
+                    f"{en_prefix}a GIF{name_hint}; its visual is attached so react to the exact scene, text, and vibe."
+                )
+            else:
+                name_hint = f" (نام فایل: {anim_name[:60]})" if anim_name else ""
+                note = (
+                    f"{prefix}گیف (GIF){name_hint}{suffix}؛ تصویر/ویدیو آن پیوست شده تا دقیقاً متناسب با صحنه، متن و حس‌وحال گیف جواب بدهی."
+                )
+            return att, note
 
     # 3. Sticker
     stk = getattr(msg, "sticker", None)
@@ -324,11 +347,16 @@ async def _extract_from_single_message(
         if att is None and thumb_fid:
             att = await download_telegram_file_b64(bot, thumb_fid, fallback_mime="image/webp")
         if att is not None:
-            emoji_hint = f" (ایموجی استیکر: {stk_emoji})" if stk_emoji else ""
-            return att, f"{prefix}استیکر{emoji_hint}{suffix}؛ تصویر استیکر پیوست شده تا متناسب با حس‌وحالش جواب بدهی."
+            if is_en:
+                emoji_hint = f" (sticker emoji: {stk_emoji})" if stk_emoji else ""
+                note = f"{en_prefix}a sticker{emoji_hint}; the sticker image is attached so match its vibe."
+            else:
+                emoji_hint = f" (ایموجی استیکر: {stk_emoji})" if stk_emoji else ""
+                note = f"{prefix}استیکر{emoji_hint}{suffix}؛ تصویر استیکر پیوست شده تا متناسب با حس‌وحالش جواب بدهی."
+            return att, note
 
     # 4. Video / Video Note (thumbnail inspection)
-    for attr, label in (("video_note", "ویدیومسیج"), ("video", "ویدیو")):
+    for attr, fa_label, en_label in (("video_note", "ویدیومسیج", "a video note"), ("video", "ویدیو", "a video")):
         vobj = getattr(msg, attr, None)
         if vobj is not None and _valid_str(getattr(vobj, "file_id", None)):
             thumb = getattr(vobj, "thumbnail", None) or getattr(vobj, "thumb", None)
@@ -336,7 +364,12 @@ async def _extract_from_single_message(
             if thumb_fid:
                 att = await download_telegram_file_b64(bot, thumb_fid, fallback_mime="image/jpeg")
                 if att is not None:
-                    return att, f"{prefix}{label}{suffix}؛ فریم پیش‌نمایش آن پیوست شده است."
+                    note = (
+                        f"{en_prefix}{en_label}; its preview frame is attached."
+                        if is_en
+                        else f"{prefix}{fa_label}{suffix}؛ فریم پیش‌نمایش آن پیوست شده است."
+                    )
+                    return att, note
 
     return None, None
 
@@ -347,16 +380,21 @@ async def extract_visual_attachment_from_message(
     *,
     provider: str = "9router",
     include_reply: bool = True,
+    language: str = "fa",
 ) -> tuple[dict[str, str] | None, str | None]:
     """Extract visual media from message (or its replied message) for Vision-enabled LLMs."""
-    att, note = await _extract_from_single_message(bot, message, provider=provider, is_reply=False)
+    att, note = await _extract_from_single_message(
+        bot, message, provider=provider, is_reply=False, language=language
+    )
     if att is not None:
         return att, note
 
     if include_reply:
         reply = getattr(message, "reply_to_message", None)
         if reply is not None and not getattr(reply, "forum_topic_created", None):
-            att, note = await _extract_from_single_message(bot, reply, provider=provider, is_reply=True)
+            att, note = await _extract_from_single_message(
+                bot, reply, provider=provider, is_reply=True, language=language
+            )
             if att is not None:
                 return att, note
 
@@ -415,27 +453,35 @@ async def fetch_user_profile_context(
     bot: Bot,
     target_user: Any,
     *,
+    language: str = "fa",
     now: float | None = None,
 ) -> dict[str, Any]:
     """Fetch a Telegram user's bio and latest profile photo (cached 5 minutes)."""
+    is_en = language == "en"
+    lang_key = "en" if is_en else "fa"
     user_id = _valid_int(getattr(target_user, "id", None))
     fallback_name = (
         _valid_str(getattr(target_user, "full_name", None))
         or _valid_str(getattr(target_user, "first_name", None))
-        or "کاربر"
+        or ("User" if is_en else "کاربر")
     )
     fallback_username = _valid_str(getattr(target_user, "username", None))
 
     if user_id is None or user_id <= 0:
+        unavail = (
+            f"- Name: {fallback_name}\n- Bio and profile photo were not accessible."
+            if is_en
+            else f"- نام: {fallback_name}\n- بیوگرافی و عکس پروفایل در دسترس نبود."
+        )
         return {
-            "context_text": f"- نام: {fallback_name}\n- بیوگرافی و عکس پروفایل در دسترس نبود.",
+            "context_text": unavail,
             "attachment": None,
             "has_bio": False,
             "has_photo": False,
         }
 
     current = now if now is not None else time.monotonic()
-    cached = _profile_cache.get(user_id)
+    cached = _profile_cache.get((user_id, lang_key))
     if cached is not None and (current - cached[0]) < PROFILE_CACHE_TTL_SECONDS:
         return dict(cached[1])
 
@@ -473,18 +519,33 @@ async def fetch_user_profile_context(
     except Exception as exc:
         logger.debug("Could not fetch profile photo for user %s: %s", user_id, exc)
 
-    lines = [f"- نام در تلگرام: {display_name}"]
-    if username:
-        lines.append(f"- آیدی: @{username}")
-    if bio:
-        lines.append(f"- بیوگرافی (Bio): «{bio}»")
+    if is_en:
+        lines = [f"- Telegram name: {display_name}"]
+        if username:
+            lines.append(f"- Username: @{username}")
+        if bio:
+            lines.append(f'- Bio: "{bio}"')
+        else:
+            lines.append("- Bio: Empty or hidden by user privacy settings.")
+        if photo_att is not None:
+            lines.append(
+                "- Profile photo: Attached (check the actual style, vibe, and details in the photo and give an honest take/rating)."
+            )
+        else:
+            lines.append("- Profile photo: None or hidden due to Telegram privacy settings.")
     else:
-        lines.append("- بیوگرافی (Bio): خالی یا به‌خاطر تنظیمات حریم خصوصی کاربر برای ربات قابل مشاهده نیست.")
+        lines = [f"- نام در تلگرام: {display_name}"]
+        if username:
+            lines.append(f"- آیدی: @{username}")
+        if bio:
+            lines.append(f"- بیوگرافی (Bio): «{bio}»")
+        else:
+            lines.append("- بیوگرافی (Bio): خالی یا به‌خاطر تنظیمات حریم خصوصی کاربر برای ربات قابل مشاهده نیست.")
 
-    if photo_att is not None:
-        lines.append("- عکس پروفایل: تصویر پروفایل کاربر پیوست شده است (به استایل، وایب و جزئیات واقعی داخل عکس دقت کن و نظر/نمره واقعی بده).")
-    else:
-        lines.append("- عکس پروفایل: عکس پروفایلی ندارد یا به دلیل حریم خصوصی تلگرام برای ربات پنهان است.")
+        if photo_att is not None:
+            lines.append("- عکس پروفایل: تصویر پروفایل کاربر پیوست شده است (به استایل، وایب و جزئیات واقعی داخل عکس دقت کن و نظر/نمره واقعی بده).")
+        else:
+            lines.append("- عکس پروفایل: عکس پروفایلی ندارد یا به دلیل حریم خصوصی تلگرام برای ربات پنهان است.")
 
     result = {
         "context_text": "\n".join(lines),
@@ -492,5 +553,5 @@ async def fetch_user_profile_context(
         "has_bio": bool(bio),
         "has_photo": photo_att is not None,
     }
-    _profile_cache[user_id] = (current, dict(result))
+    _profile_cache[(user_id, lang_key)] = (current, dict(result))
     return result
