@@ -13,7 +13,7 @@ from bot.config import get_settings
 from bot.database import repository
 from bot.filters import AdminFilter, ForumGroupFilter, PrivateChatFilter
 from bot.handlers.admin import try_delete_command
-from bot.handlers.panel import safe_answer_callback, safe_edit_message
+from bot.handlers.panel import _get_today_start_utc_iso, safe_answer_callback, safe_edit_message
 from bot.handlers.private import handle_stranger_contact
 from bot.keyboards.form import (
     FORM_ARCHIVE_PAGE_SIZE,
@@ -898,7 +898,10 @@ async def handle_form_callback(
             return
         if len(groups) == 1:
             chat_id = int(groups[0]["chat_id"])
-            topics = await repository.list_topics(chat_id)
+            topics = await repository.list_topics_with_counts_today(
+                chat_id,
+                _get_today_start_utc_iso(),
+            )
             if not topics:
                 topics = [{"thread_id": 1, "name": "عمومی"}]
             title = escape_html(str(groups[0].get("title") or f"گروه {chat_id}"))
@@ -928,7 +931,10 @@ async def handle_form_callback(
             page = 0
         grp = await repository.get_known_group(chat_id)
         title = escape_html(str((grp or {}).get("title") or f"گروه {chat_id}"))
-        topics = await repository.list_topics(chat_id)
+        topics = await repository.list_topics_with_counts_today(
+            chat_id,
+            _get_today_start_utc_iso(),
+        )
         if not topics:
             topics = [{"thread_id": 1, "name": "عمومی"}]
         await safe_edit_message(

@@ -170,6 +170,7 @@ def _isolate_caches(monkeypatch, tmp_path: Path):
     set_bot_username("HillsTestBot")
     monkeypatch.setenv("BOT_TOKEN", "123456:TEST_TOKEN")
     monkeypatch.setenv("ADMIN_IDS", "9999")
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", "")
     monkeypatch.setenv("AI_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", "test_key")
     monkeypatch.setenv("DB_PATH", str(tmp_path / "test_bot.db"))
@@ -549,3 +550,80 @@ def test_fallback_ooxml_docx_works_without_python_docx(monkeypatch):
     assert "ضبط ویدیو معرفی" in text
     assert "مصاحبه شماره: ۱ (بدون نام)" in text
     assert "نقل‌قول دقیق از زبان عضو" in text
+
+
+@pytest.mark.asyncio
+async def test_admin_publish_to_selected_topic_single_and_multi_group(tmp_path: Path):
+    """Admin clicking 'publish to topic' works for both single-group and multi-group flows."""
+    db_file = tmp_path / "form_pub_topic.db"
+    await init_db(str(db_file))
+    try:
+        g1 = -100111
+        g2 = -100222
+        await repository.upsert_known_group(g1, title="Prime Group", is_forum=True)
+        await repository.upsert_topic(g1, 1, name="عمومی")
+        await repository.upsert_topic(g1, 3, name="The Hub")
+
+        bot = _make_bot(admin_user_ids={9999})
+        fsm, _ = _make_fsm()
+
+        # 1. Single group: pub -> shows topics directly -> pubt sends card into selected topic
+        pub_cb = _make_cb(9999, FormCB(action="pub", cid=0))
+        await handle_form_callback(pub_cb, FormCB(action="pub", cid=0), bot, fsm)
+        pub_cb.message.edit_text.assert_awaited_once()
+        topics_kb = pub_cb.message.edit_text.call_args.kwargs["reply_markup"]
+        hub_btn = next(
+            btn
+            for row in topics_kb.inline_keyboard
+            for btn in row
+            if "The Hub" in btn.text
+        )
+        hub_cb_data = FormCB.unpack(hub_btn.callback_data)
+        assert hub_cb_data.action == "pubt"
+
+        pubt_cb = _make_cb(9999, hub_cb_data)
+        await handle_form_callback(pubt_cb, hub_cb_data, bot, fsm)
+        bot.send_message.assert_awaited()
+        sent_kwargs = bot.send_message.call_args.kwargs
+        assert sent_kwargs["chat_id"] == g1
+        assert sent_kwargs["message_thread_id"] == 3
+        assert "کندوی هیلز" in sent_kwargs["text"]
+
+        # 2. Multi-group: pub -> shows groups -> pubg -> shows topics -> pubt sends to General (None)
+        await repository.upsert_known_group(g2, title="Second Group", is_forum=True)
+        await repository.upsert_topic(g2, 1, name="عمومی")
+        active = await repository.get_active_form_campaign()
+        cid = int(active["id"])
+
+        pub_multi_cb = _make_cb(9999, FormCB(action="pub", cid=cid))
+        await handle_form_callback(pub_multi_cb, FormCB(action="pub", cid=cid), bot, fsm)
+        groups_kb = pub_multi_cb.message.edit_text.call_args.kwargs["reply_markup"]
+        g2_btn = next(
+            btn
+            for row in groups_kb.inline_keyboard
+            for btn in row
+            if "Second Group" in btn.text
+        )
+        g2_data = FormCB.unpack(g2_btn.callback_data)
+        assert g2_data.action == "pubg"
+
+        pubg_cb = _make_cb(9999, g2_data)
+        await handle_form_callback(pubg_cb, g2_data, bot, fsm)
+        g2_topics_kb = pubg_cb.message.edit_text.call_args.kwargs["reply_markup"]
+        gen_btn = next(
+            btn
+            for row in g2_topics_kb.inline_keyboard
+            for btn in row
+            if "عمومی" in btn.text
+        )
+        gen_data = FormCB.unpack(gen_btn.callback_data)
+        assert gen_data.action == "pubt"
+
+        bot.send_message.reset_mock()
+        pubt_g2_cb = _make_cb(9999, gen_data)
+        await handle_form_callback(pubt_g2_cb, gen_data, bot, fsm)
+        sent_g2 = bot.send_message.call_args.kwargs
+        assert sent_g2["chat_id"] == g2
+        assert sent_g2["message_thread_id"] is None
+    finally:
+        await close_db()
