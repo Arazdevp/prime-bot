@@ -3267,3 +3267,292 @@ async def clear_ai_chat_media(
         cur = await conn.execute(f"DELETE FROM ai_chat_media{where_sql};", tuple(params))
         await conn.commit()
         return int(cur.rowcount or 0)
+
+
+# ---------------------------------------------------------------------------
+# Hills Hive Anonymous Form Campaigns & Submissions
+# ---------------------------------------------------------------------------
+
+
+async def create_form_campaign(
+    *,
+    title: str,
+    created_by: int,
+    target_chat_id: int | None = None,
+    target_thread_id: int | None = None,
+) -> dict[str, Any]:
+    """Create and persist a new active form campaign."""
+    conn = get_db()
+    lock = get_write_lock()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async with lock:
+        cur = await conn.execute(
+            """
+            INSERT INTO form_campaigns (
+                title, status, created_by, target_chat_id, target_thread_id,
+                announce_message_id, created_at, closed_at, closed_by
+            )
+            VALUES (?, 'active', ?, ?, ?, NULL, ?, NULL, NULL);
+            """,
+            (title, int(created_by), target_chat_id, target_thread_id, now_iso),
+        )
+        campaign_id = int(cur.lastrowid)
+        await conn.commit()
+        row_cur = await conn.execute(
+            "SELECT * FROM form_campaigns WHERE id = ?;",
+            (campaign_id,),
+        )
+        row = await row_cur.fetchone()
+    return dict(row) if row else {
+        "id": campaign_id,
+        "title": title,
+        "status": "active",
+        "created_by": int(created_by),
+        "target_chat_id": target_chat_id,
+        "target_thread_id": target_thread_id,
+        "announce_message_id": None,
+        "created_at": now_iso,
+        "closed_at": None,
+        "closed_by": None,
+    }
+
+
+async def get_form_campaign(campaign_id: int) -> dict[str, Any] | None:
+    """Fetch a single form campaign by ID."""
+    conn = get_db()
+    cur = await conn.execute(
+        "SELECT * FROM form_campaigns WHERE id = ?;",
+        (int(campaign_id),),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_active_form_campaign() -> dict[str, Any] | None:
+    """Return the most recently created active form campaign, if any."""
+    conn = get_db()
+    cur = await conn.execute(
+        """
+        SELECT * FROM form_campaigns
+        WHERE status = 'active'
+        ORDER BY id DESC
+        LIMIT 1;
+        """
+    )
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def list_form_campaigns(
+    *,
+    status: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """List form campaigns ordered newest-first, optionally filtered by status."""
+    conn = get_db()
+    if status is not None:
+        cur = await conn.execute(
+            """
+            SELECT fc.*, COALESCE(cnt.response_count, 0) AS response_count
+            FROM form_campaigns fc
+            LEFT JOIN (
+                SELECT campaign_id, COUNT(*) AS response_count
+                FROM form_submissions
+                GROUP BY campaign_id
+            ) cnt ON cnt.campaign_id = fc.id
+            WHERE fc.status = ?
+            ORDER BY fc.id DESC
+            LIMIT ? OFFSET ?;
+            """,
+            (status, int(limit), int(offset)),
+        )
+    else:
+        cur = await conn.execute(
+            """
+            SELECT fc.*, COALESCE(cnt.response_count, 0) AS response_count
+            FROM form_campaigns fc
+            LEFT JOIN (
+                SELECT campaign_id, COUNT(*) AS response_count
+                FROM form_submissions
+                GROUP BY campaign_id
+            ) cnt ON cnt.campaign_id = fc.id
+            ORDER BY fc.id DESC
+            LIMIT ? OFFSET ?;
+            """,
+            (int(limit), int(offset)),
+        )
+    rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def count_form_campaigns(*, status: str | None = None) -> int:
+    """Return total number of form campaigns, optionally filtered by status."""
+    conn = get_db()
+    if status is not None:
+        cur = await conn.execute(
+            "SELECT COUNT(*) FROM form_campaigns WHERE status = ?;",
+            (status,),
+        )
+    else:
+        cur = await conn.execute("SELECT COUNT(*) FROM form_campaigns;")
+    row = await cur.fetchone()
+    return int(row[0]) if row else 0
+
+
+async def update_form_campaign_announcement(
+    campaign_id: int,
+    *,
+    target_chat_id: int,
+    target_thread_id: int,
+    announce_message_id: int,
+) -> None:
+    """Persist where the form invitation card was published in a group topic."""
+    conn = get_db()
+    lock = get_write_lock()
+    async with lock:
+        await conn.execute(
+            """
+            UPDATE form_campaigns
+            SET target_chat_id = ?, target_thread_id = ?, announce_message_id = ?
+            WHERE id = ?;
+            """,
+            (int(target_chat_id), int(target_thread_id), int(announce_message_id), int(campaign_id)),
+        )
+        await conn.commit()
+
+
+async def close_form_campaign(campaign_id: int, *, closed_by: int) -> dict[str, Any] | None:
+    """Atomically close an active form campaign and return the updated record, or None if already closed/missing."""
+    conn = get_db()
+    lock = get_write_lock()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async with lock:
+        cur = await conn.execute(
+            """
+            UPDATE form_campaigns
+            SET status = 'closed', closed_at = ?, closed_by = ?
+            WHERE id = ? AND status = 'active';
+            """,
+            (now_iso, int(closed_by), int(campaign_id)),
+        )
+        await conn.commit()
+        if cur.rowcount == 0:
+            return None
+        row_cur = await conn.execute(
+            "SELECT * FROM form_campaigns WHERE id = ?;",
+            (int(campaign_id),),
+        )
+        row = await row_cur.fetchone()
+    return dict(row) if row else None
+
+
+async def has_user_submitted_form(campaign_id: int, user_hash: str) -> bool:
+    """Return True if user_hash has already submitted a response to campaign_id."""
+    conn = get_db()
+    cur = await conn.execute(
+        """
+        SELECT 1 FROM form_participants
+        WHERE campaign_id = ? AND user_hash = ?
+        LIMIT 1;
+        """,
+        (int(campaign_id), user_hash),
+    )
+    return (await cur.fetchone()) is not None
+
+
+async def submit_form_response(
+    *,
+    campaign_id: int,
+    answers: dict[str, Any],
+    user_hash: str,
+    allow_multiple: bool = False,
+) -> int | None:
+    """Atomically record an anonymous form submission and participation hash.
+
+    Returns the sequential 1-based response_number, or None if the campaign is not active
+    or the non-admin participant already submitted.
+    """
+    conn = get_db()
+    lock = get_write_lock()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    answers_json = json.dumps(answers, ensure_ascii=False)
+
+    async with lock:
+        c_cur = await conn.execute(
+            "SELECT status FROM form_campaigns WHERE id = ?;",
+            (int(campaign_id),),
+        )
+        c_row = await c_cur.fetchone()
+        if not c_row or c_row["status"] != "active":
+            return None
+
+        if not allow_multiple:
+            p_cur = await conn.execute(
+                "SELECT 1 FROM form_participants WHERE campaign_id = ? AND user_hash = ? LIMIT 1;",
+                (int(campaign_id), user_hash),
+            )
+            if await p_cur.fetchone() is not None:
+                return None
+
+        num_cur = await conn.execute(
+            "SELECT COALESCE(MAX(response_number), 0) + 1 FROM form_submissions WHERE campaign_id = ?;",
+            (int(campaign_id),),
+        )
+        num_row = await num_cur.fetchone()
+        response_number = int(num_row[0]) if num_row else 1
+
+        await conn.execute(
+            """
+            INSERT INTO form_submissions (campaign_id, response_number, answers_json, submitted_at)
+            VALUES (?, ?, ?, ?);
+            """,
+            (int(campaign_id), response_number, answers_json, now_iso),
+        )
+        await conn.execute(
+            """
+            INSERT INTO form_participants (campaign_id, user_hash, submission_count, last_submitted_at)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(campaign_id, user_hash) DO UPDATE SET
+                submission_count = form_participants.submission_count + 1,
+                last_submitted_at = excluded.last_submitted_at;
+            """,
+            (int(campaign_id), user_hash, now_iso),
+        )
+        await conn.commit()
+    return response_number
+
+
+async def count_form_submissions(campaign_id: int) -> int:
+    """Return total number of anonymous submissions recorded for campaign_id."""
+    conn = get_db()
+    cur = await conn.execute(
+        "SELECT COUNT(*) FROM form_submissions WHERE campaign_id = ?;",
+        (int(campaign_id),),
+    )
+    row = await cur.fetchone()
+    return int(row[0]) if row else 0
+
+
+async def list_form_submissions(campaign_id: int) -> list[dict[str, Any]]:
+    """Return all anonymous submissions for campaign_id ordered by response_number."""
+    conn = get_db()
+    cur = await conn.execute(
+        """
+        SELECT id, campaign_id, response_number, answers_json, submitted_at
+        FROM form_submissions
+        WHERE campaign_id = ?
+        ORDER BY response_number ASC;
+        """,
+        (int(campaign_id),),
+    )
+    rows = await cur.fetchall()
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        try:
+            item["answers"] = json.loads(item["answers_json"])
+        except Exception:
+            item["answers"] = {}
+        result.append(item)
+    return result

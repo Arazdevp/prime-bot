@@ -281,6 +281,44 @@ CREATE TABLE IF NOT EXISTS ai_chat_media (
 
 CREATE INDEX IF NOT EXISTS idx_ai_chat_media_type_mood
     ON ai_chat_media(media_type, mood, use_count ASC);
+
+CREATE TABLE IF NOT EXISTS form_campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_by INTEGER NOT NULL,
+    target_chat_id INTEGER,
+    target_thread_id INTEGER,
+    announce_message_id INTEGER,
+    created_at TEXT NOT NULL,
+    closed_at TEXT,
+    closed_by INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_form_campaigns_status_created
+    ON form_campaigns(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS form_submissions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER NOT NULL,
+    response_number INTEGER NOT NULL,
+    answers_json TEXT NOT NULL,
+    submitted_at TEXT NOT NULL,
+    UNIQUE(campaign_id, response_number),
+    FOREIGN KEY(campaign_id) REFERENCES form_campaigns(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_form_submissions_campaign_num
+    ON form_submissions(campaign_id, response_number ASC);
+
+CREATE TABLE IF NOT EXISTS form_participants (
+    campaign_id INTEGER NOT NULL,
+    user_hash TEXT NOT NULL,
+    submission_count INTEGER NOT NULL DEFAULT 1,
+    last_submitted_at TEXT NOT NULL,
+    PRIMARY KEY(campaign_id, user_hash),
+    FOREIGN KEY(campaign_id) REFERENCES form_campaigns(id) ON DELETE CASCADE
+);
 """
 
 
@@ -585,6 +623,45 @@ async def _apply_migrations(conn: aiosqlite.Connection) -> None:
                 ON ai_chat_media(media_type, mood, use_count ASC);
         """)
         await conn.execute("PRAGMA user_version = 10;")
+        await conn.commit()
+
+    if current_version < 11:
+        await conn.executescript("""
+            CREATE TABLE IF NOT EXISTS form_campaigns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_by INTEGER NOT NULL,
+                target_chat_id INTEGER,
+                target_thread_id INTEGER,
+                announce_message_id INTEGER,
+                created_at TEXT NOT NULL,
+                closed_at TEXT,
+                closed_by INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_form_campaigns_status_created
+                ON form_campaigns(status, created_at DESC);
+            CREATE TABLE IF NOT EXISTS form_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER NOT NULL,
+                response_number INTEGER NOT NULL,
+                answers_json TEXT NOT NULL,
+                submitted_at TEXT NOT NULL,
+                UNIQUE(campaign_id, response_number),
+                FOREIGN KEY(campaign_id) REFERENCES form_campaigns(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_form_submissions_campaign_num
+                ON form_submissions(campaign_id, response_number ASC);
+            CREATE TABLE IF NOT EXISTS form_participants (
+                campaign_id INTEGER NOT NULL,
+                user_hash TEXT NOT NULL,
+                submission_count INTEGER NOT NULL DEFAULT 1,
+                last_submitted_at TEXT NOT NULL,
+                PRIMARY KEY(campaign_id, user_hash),
+                FOREIGN KEY(campaign_id) REFERENCES form_campaigns(id) ON DELETE CASCADE
+            );
+        """)
+        await conn.execute("PRAGMA user_version = 11;")
         await conn.commit()
 
 

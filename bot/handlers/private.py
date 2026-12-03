@@ -338,6 +338,14 @@ async def cmd_private_start(message: Message, bot: Bot, state: FSMContext) -> No
         payload = _extract_start_payload(message.text)
         role, _groups = await resolve_user_role(bot, user.id)
 
+        # Deep-link: '/start form' or '/start form_<campaign_id>' -> Hills Hive questionnaire
+        if payload == "form" or (payload.startswith("form_") and payload[5:].isdigit()):
+            from bot.handlers.form import start_form_from_deeplink
+
+            target_cid = int(payload[5:]) if payload.startswith("form_") else None
+            await start_form_from_deeplink(message, bot, state, campaign_id=target_cid)
+            return
+
         # Deep-link: '/start dt_<session_id>' -> show DeepTalk participant list to any group member
         if payload.startswith("dt_") and payload[3:].isdigit():
             session_id = int(payload[3:])
@@ -535,7 +543,9 @@ async def cmd_private_help(message: Message, bot: Bot) -> None:
                     "• در هر تاپیک گروه یا همینجا <code>/timer</code> رو بزن تا پنل شیشه‌ای تایمر باز بشه.\n"
                     "• می‌تونی <b>تایمر دقیقه‌ای / ساعتی</b> یا <b>تایمر روزی (تقویم شمسی)</b> تنظیم کنی و یادداشت بذاری.\n"
                     "• میانبر سریع: <code>/timer 30m برم شام</code> یا <code>/timer فردا 09:00 جلسه</code>\n"
-                    "• وقتی تایمر به صدا در بیاد، هم توی همون تاپیک تگ می‌شی و هم همزمان همینجا بهت خبر میدم! 🔔"
+                    "• وقتی تایمر به صدا در بیاد، هم توی همون تاپیک تگ می‌شی و هم همزمان همینجا بهت خبر میدم! 🔔\n\n"
+                    "📋 <b>فرم پرسشنامه:</b>\n"
+                    "• در صورت فعال بودن فرم «کندوی هیلز»، با دستور <code>/form</code> می‌توانی کاملاً بی‌نام شرکت کنی."
                 )
                 await _safe_answer(message, member_help, reply_markup=_build_member_entry_kb(user.id))
                 return
