@@ -6,13 +6,9 @@ from io import BytesIO
 import logging
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+import zipfile
 from zoneinfo import ZoneInfo
-from docx import Document
-from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml import OxmlElement, parse_xml
-from docx.oxml.ns import nsdecls, qn
-from docx.shared import Inches, Pt, RGBColor
 from bot.config import get_settings
 from bot.texts.form_texts import (
     FORM_INTRO_TEXT,
@@ -35,144 +31,6 @@ _CALLOUT_BG = "F1F5F9"
 _BORDER_COLOR = "CBD5E1"
 
 
-def _set_paragraph_rtl(paragraph: Any, *, align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.RIGHT) -> None:
-    """Configure paragraph bidi flag and alignment for proper Persian RTL rendering."""
-    paragraph.alignment = align
-    pPr = paragraph._p.get_or_add_pPr()
-    bidi = pPr.find(qn("w:bidi"))
-    if bidi is None:
-        bidi = OxmlElement("w:bidi")
-        pPr.append(bidi)
-    bidi.set(qn("w:val"), "1")
-
-
-def _style_run_rtl(
-    run: Any,
-    *,
-    size_pt: float = 10.5,
-    bold: bool = False,
-    italic: bool = False,
-    color: RGBColor | None = None,
-) -> None:
-    """Apply Tahoma font (ASCII + Complex Script), RTL flag, and typography to a run."""
-    run.font.name = _FONT_NAME
-    run.font.size = Pt(size_pt)
-    run.bold = bold
-    run.italic = italic
-    if color is not None:
-        run.font.color.rgb = color
-
-    rPr = run._r.get_or_add_rPr()
-    rFonts = rPr.find(qn("w:rFonts"))
-    if rFonts is None:
-        rFonts = OxmlElement("w:rFonts")
-        rPr.insert(0, rFonts)
-    rFonts.set(qn("w:ascii"), _FONT_NAME)
-    rFonts.set(qn("w:hAnsi"), _FONT_NAME)
-    rFonts.set(qn("w:cs"), _FONT_NAME)
-
-    rtl = rPr.find(qn("w:rtl"))
-    if rtl is None:
-        rtl = OxmlElement("w:rtl")
-        rPr.append(rtl)
-    rtl.set(qn("w:val"), "1")
-
-
-def _add_rtl_paragraph(
-    doc: Document,
-    text: str = "",
-    *,
-    size_pt: float = 10.5,
-    bold: bool = False,
-    italic: bool = False,
-    color: RGBColor | None = None,
-    align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.RIGHT,
-    space_before: float = 2.0,
-    space_after: float = 4.0,
-) -> Any:
-    """Add a styled RTL paragraph to the Word document."""
-    p = doc.add_paragraph()
-    _set_paragraph_rtl(p, align=align)
-    p.paragraph_format.space_before = Pt(space_before)
-    p.paragraph_format.space_after = Pt(space_after)
-    p.paragraph_format.line_spacing = 1.35
-    if text:
-        r = p.add_run(text)
-        _style_run_rtl(r, size_pt=size_pt, bold=bold, italic=italic, color=color)
-    return p
-
-
-def _set_table_rtl_and_borders(table: Any) -> None:
-    """Enable RTL column visual order and subtle clean cell borders on a table."""
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    tblPr = table._tbl.tblPr
-    if tblPr.find(qn("w:bidiVisual")) is None:
-        tblPr.append(OxmlElement("w:bidiVisual"))
-
-    borders_xml = (
-        f'<w:tblBorders {nsdecls("w")}>'
-        f'<w:top w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
-        f'<w:left w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
-        f'<w:bottom w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
-        f'<w:right w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
-        f'<w:insideH w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
-        f'<w:insideV w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
-        "</w:tblBorders>"
-    )
-    existing = tblPr.find(qn("w:tblBorders"))
-    if existing is not None:
-        tblPr.remove(existing)
-    tblPr.append(parse_xml(borders_xml))
-
-
-def _set_cell_shading(cell: Any, hex_color: str) -> None:
-    tcPr = cell._tc.get_or_add_tcPr()
-    existing = tcPr.find(qn("w:shd"))
-    if existing is not None:
-        tcPr.remove(existing)
-    shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color}"/>')
-    tcPr.append(shd)
-
-
-def _set_cell_margins(cell: Any, *, top: int = 100, bottom: int = 100, left: int = 140, right: int = 140) -> None:
-    tcPr = cell._tc.get_or_add_tcPr()
-    existing = tcPr.find(qn("w:tcMar"))
-    if existing is not None:
-        tcPr.remove(existing)
-    mar_xml = (
-        f'<w:tcMar {nsdecls("w")}>'
-        f'<w:top w:w="{top}" w:type="dxa"/>'
-        f'<w:left w:w="{left}" w:type="dxa"/>'
-        f'<w:bottom w:w="{bottom}" w:type="dxa"/>'
-        f'<w:right w:w="{right}" w:type="dxa"/>'
-        "</w:tcMar>"
-    )
-    tcPr.append(parse_xml(mar_xml))
-
-
-def _fill_cell_rtl(
-    cell: Any,
-    text: str,
-    *,
-    bold: bool = False,
-    size_pt: float = 9.5,
-    color: RGBColor | None = None,
-    bg_hex: str | None = None,
-    align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.RIGHT,
-) -> None:
-    if bg_hex:
-        _set_cell_shading(cell, bg_hex)
-    _set_cell_margins(cell)
-    p = cell.paragraphs[0]
-    p.text = ""
-    _set_paragraph_rtl(p, align=align)
-    p.paragraph_format.space_before = Pt(1)
-    p.paragraph_format.space_after = Pt(1)
-    p.paragraph_format.line_spacing = 1.3
-    r = p.add_run(text)
-    _style_run_rtl(r, size_pt=size_pt, bold=bold, color=color)
-
-
 def _format_tehran_jalali(iso_str: str | None, tz_name: str) -> str:
     if not iso_str:
         return "—"
@@ -181,12 +39,17 @@ def _format_tehran_jalali(iso_str: str | None, tz_name: str) -> str:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         tehran_dt = dt.astimezone(ZoneInfo(tz_name))
-        return f"{format_persian_date(tehran_dt)} ({format_persian_short_date(tehran_dt)}) — ساعت {to_persian_digits(tehran_dt.strftime('%H:%M'))}"
+        return (
+            f"{format_persian_date(tehran_dt)} ({format_persian_short_date(tehran_dt)})"
+            f" — ساعت {to_persian_digits(tehran_dt.strftime('%H:%M'))}"
+        )
     except Exception:
         return str(iso_str)
 
 
-def _compute_choice_stats(submissions: list[dict[str, Any]]) -> tuple[dict[str, int], list[str], dict[str, int], list[str]]:
+def _compute_choice_stats(
+    submissions: list[dict[str, Any]],
+) -> tuple[dict[str, int], list[str], dict[str, int], list[str]]:
     """Compute counts for Q4 and Q6 options plus custom 'other' text lists."""
     q4 = QUESTION_BY_NUMBER[4]
     q6 = QUESTION_BY_NUMBER[6]
@@ -224,13 +87,158 @@ def _compute_choice_stats(submissions: list[dict[str, Any]]) -> tuple[dict[str, 
     return q4_counts, q4_others, q6_counts, q6_others
 
 
-def build_form_docx_bytes_sync(
+def _build_with_python_docx(
     campaign: dict[str, Any],
     submissions: list[dict[str, Any]],
     *,
     tz_name: str = "Asia/Tehran",
-) -> tuple[bytes, str]:
-    """Synchronously build an RTL Persian .docx report and return (bytes, filename)."""
+) -> bytes:
+    """Build a richly styled RTL Persian .docx using python-docx (lazy-imported)."""
+    from docx import Document
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Inches, Pt, RGBColor
+
+    def _set_paragraph_rtl(
+        paragraph: Any,
+        *,
+        align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.RIGHT,
+    ) -> None:
+        paragraph.alignment = align
+        pPr = paragraph._p.get_or_add_pPr()
+        bidi = pPr.find(qn("w:bidi"))
+        if bidi is None:
+            bidi = OxmlElement("w:bidi")
+            pPr.append(bidi)
+        bidi.set(qn("w:val"), "1")
+
+    def _style_run_rtl(
+        run: Any,
+        *,
+        size_pt: float = 10.5,
+        bold: bool = False,
+        italic: bool = False,
+        color: RGBColor | None = None,
+    ) -> None:
+        run.font.name = _FONT_NAME
+        run.font.size = Pt(size_pt)
+        run.bold = bold
+        run.italic = italic
+        if color is not None:
+            run.font.color.rgb = color
+
+        rPr = run._r.get_or_add_rPr()
+        rFonts = rPr.find(qn("w:rFonts"))
+        if rFonts is None:
+            rFonts = OxmlElement("w:rFonts")
+            rPr.insert(0, rFonts)
+        rFonts.set(qn("w:ascii"), _FONT_NAME)
+        rFonts.set(qn("w:hAnsi"), _FONT_NAME)
+        rFonts.set(qn("w:cs"), _FONT_NAME)
+
+        rtl = rPr.find(qn("w:rtl"))
+        if rtl is None:
+            rtl = OxmlElement("w:rtl")
+            rPr.append(rtl)
+        rtl.set(qn("w:val"), "1")
+
+    def _add_rtl_paragraph(
+        doc_obj: Any,
+        text: str = "",
+        *,
+        size_pt: float = 10.5,
+        bold: bool = False,
+        italic: bool = False,
+        color: RGBColor | None = None,
+        align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.RIGHT,
+        space_before: float = 2.0,
+        space_after: float = 4.0,
+    ) -> Any:
+        p = doc_obj.add_paragraph()
+        _set_paragraph_rtl(p, align=align)
+        p.paragraph_format.space_before = Pt(space_before)
+        p.paragraph_format.space_after = Pt(space_after)
+        p.paragraph_format.line_spacing = 1.35
+        if text:
+            r = p.add_run(text)
+            _style_run_rtl(r, size_pt=size_pt, bold=bold, italic=italic, color=color)
+        return p
+
+    def _set_table_rtl_and_borders(table: Any) -> None:
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        tblPr = table._tbl.tblPr
+        if tblPr.find(qn("w:bidiVisual")) is None:
+            tblPr.append(OxmlElement("w:bidiVisual"))
+
+        borders_xml = (
+            f'<w:tblBorders {nsdecls("w")}>'
+            f'<w:top w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
+            f'<w:left w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
+            f'<w:bottom w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
+            f'<w:right w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
+            f'<w:insideH w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
+            f'<w:insideV w:val="single" w:sz="4" w:space="0" w:color="{_BORDER_COLOR}"/>'
+            "</w:tblBorders>"
+        )
+        existing = tblPr.find(qn("w:tblBorders"))
+        if existing is not None:
+            tblPr.remove(existing)
+        tblPr.append(parse_xml(borders_xml))
+
+    def _set_cell_shading(cell: Any, hex_color: str) -> None:
+        tcPr = cell._tc.get_or_add_tcPr()
+        existing = tcPr.find(qn("w:shd"))
+        if existing is not None:
+            tcPr.remove(existing)
+        shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color}"/>')
+        tcPr.append(shd)
+
+    def _set_cell_margins(
+        cell: Any,
+        *,
+        top: int = 100,
+        bottom: int = 100,
+        left: int = 140,
+        right: int = 140,
+    ) -> None:
+        tcPr = cell._tc.get_or_add_tcPr()
+        existing = tcPr.find(qn("w:tcMar"))
+        if existing is not None:
+            tcPr.remove(existing)
+        mar_xml = (
+            f'<w:tcMar {nsdecls("w")}>'
+            f'<w:top w:w="{top}" w:type="dxa"/>'
+            f'<w:left w:w="{left}" w:type="dxa"/>'
+            f'<w:bottom w:w="{bottom}" w:type="dxa"/>'
+            f'<w:right w:w="{right}" w:type="dxa"/>'
+            "</w:tcMar>"
+        )
+        tcPr.append(parse_xml(mar_xml))
+
+    def _fill_cell_rtl(
+        cell: Any,
+        text: str,
+        *,
+        bold: bool = False,
+        size_pt: float = 9.5,
+        color: RGBColor | None = None,
+        bg_hex: str | None = None,
+        align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.RIGHT,
+    ) -> None:
+        if bg_hex:
+            _set_cell_shading(cell, bg_hex)
+        _set_cell_margins(cell)
+        p = cell.paragraphs[0]
+        p.text = ""
+        _set_paragraph_rtl(p, align=align)
+        p.paragraph_format.space_before = Pt(1)
+        p.paragraph_format.space_after = Pt(1)
+        p.paragraph_format.line_spacing = 1.3
+        r = p.add_run(text)
+        _style_run_rtl(r, size_pt=size_pt, bold=bold, color=color)
+
     doc = Document()
 
     for section in doc.sections:
@@ -274,7 +282,12 @@ def build_form_docx_bytes_sync(
         ("شماره دوره / فرم", f"#{to_persian_digits(campaign_id)}"),
         ("وضعیت پرسشنامه", "پایان‌یافته (بسته)" if is_closed else "در حال اجرا (پیش‌نمایش)"),
         ("زمان شروع", _format_tehran_jalali(campaign.get("created_at"), tz_name)),
-        ("زمان پایان", _format_tehran_jalali(campaign.get("closed_at"), tz_name) if is_closed else "هنوز در حال جمع‌آوری پاسخ"),
+        (
+            "زمان پایان",
+            _format_tehran_jalali(campaign.get("closed_at"), tz_name)
+            if is_closed
+            else "هنوز در حال جمع‌آوری پاسخ",
+        ),
         ("تعداد کل پاسخ‌های بی‌نام", f"{to_persian_digits(total_count)} نفر"),
     ]
     meta_table = doc.add_table(rows=len(meta_rows), cols=2)
@@ -551,8 +564,162 @@ def build_form_docx_bytes_sync(
 
     buf = BytesIO()
     doc.save(buf)
+    return buf.getvalue()
+
+
+def _ooxml_paragraph(text: str, *, bold: bool = False, size_half_pts: int = 21, center: bool = False) -> str:
+    """Build a single RTL WordprocessingML <w:p> element."""
+    jc = '<w:jc w:val="center"/>' if center else '<w:jc w:val="right"/>'
+    b_tag = "<w:b/>" if bold else ""
+    safe = xml_escape(text)
+    return (
+        "<w:p>"
+        f'<w:pPr><w:bidi w:val="1"/>{jc}</w:pPr>'
+        "<w:r>"
+        "<w:rPr>"
+        f'<w:rFonts w:ascii="{_FONT_NAME}" w:hAnsi="{_FONT_NAME}" w:cs="{_FONT_NAME}"/>'
+        f'<w:sz w:val="{size_half_pts}"/><w:szCs w:val="{size_half_pts}"/>'
+        f'{b_tag}<w:rtl w:val="1"/>'
+        "</w:rPr>"
+        f'<w:t xml:space="preserve">{safe}</w:t>'
+        "</w:r>"
+        "</w:p>"
+    )
+
+
+def build_fallback_ooxml_docx_bytes(
+    campaign: dict[str, Any],
+    submissions: list[dict[str, Any]],
+    *,
+    tz_name: str = "Asia/Tehran",
+) -> bytes:
+    """Pure-stdlib OOXML .docx builder used when python-docx is not installed."""
+    campaign_id = int(campaign["id"])
+    is_closed = campaign.get("status") == "closed"
+    total_count = len(submissions)
+
+    paragraphs: list[str] = [
+        _ooxml_paragraph(f"گزارش پاسخ‌های {FORM_TITLE}", bold=True, size_half_pts=30, center=True),
+        _ooxml_paragraph(FORM_INTRO_TEXT, size_half_pts=19, center=True),
+        _ooxml_paragraph(
+            f"دوره #{to_persian_digits(campaign_id)} | وضعیت: "
+            + ("پایان‌یافته" if is_closed else "در حال اجرا")
+            + f" | تعداد پاسخ‌ها: {to_persian_digits(total_count)} نفر",
+            bold=True,
+        ),
+        _ooxml_paragraph(f"زمان شروع: {_format_tehran_jalali(campaign.get('created_at'), tz_name)}"),
+    ]
+    if is_closed:
+        paragraphs.append(
+            _ooxml_paragraph(f"زمان پایان: {_format_tehran_jalali(campaign.get('closed_at'), tz_name)}")
+        )
+
+    if total_count == 0:
+        paragraphs.append(_ooxml_paragraph("هیچ پاسخی برای این پرسشنامه ثبت نشده است.", bold=True))
+    else:
+        q4_counts, q4_others, q6_counts, q6_others = _compute_choice_stats(submissions)
+        paragraphs.append(_ooxml_paragraph("۱. جمع‌بندی آماری سؤالات ۴ و ۶", bold=True, size_half_pts=24))
+        q4 = QUESTION_BY_NUMBER[4]
+        paragraphs.append(_ooxml_paragraph(f"سؤال ۴: {q4.prompt}", bold=True))
+        for i, opt in enumerate(q4.options):
+            paragraphs.append(_ooxml_paragraph(f"• {opt}: {to_persian_digits(q4_counts[str(i)])}"))
+        paragraphs.append(_ooxml_paragraph(f"• سایر: {to_persian_digits(q4_counts['other'])}"))
+        if q4_others:
+            paragraphs.append(_ooxml_paragraph("موارد «سایر» سؤال ۴: " + " | ".join(q4_others)))
+
+        q6 = QUESTION_BY_NUMBER[6]
+        paragraphs.append(_ooxml_paragraph(f"سؤال ۶: {q6.prompt}", bold=True))
+        for i, opt in enumerate(q6.options):
+            paragraphs.append(_ooxml_paragraph(f"• {opt}: {to_persian_digits(q6_counts[str(i)])}"))
+        paragraphs.append(_ooxml_paragraph(f"• سایر: {to_persian_digits(q6_counts['other'])}"))
+        if q6_others:
+            paragraphs.append(_ooxml_paragraph("موارد «سایر» سؤال ۶: " + " | ".join(q6_others)))
+
+        paragraphs.append(_ooxml_paragraph("۲. پاسخ‌های کامل شرکت‌کنندگان (بی‌نام)", bold=True, size_half_pts=24))
+        for sub in submissions:
+            resp_num = int(sub["response_number"])
+            ans = sub.get("answers") or {}
+            submitted_str = _format_tehran_jalali(sub.get("submitted_at"), tz_name)
+            paragraphs.append(
+                _ooxml_paragraph(
+                    f"پاسخ‌دهنده شماره {to_persian_digits(resp_num)} (بی‌نام) — {submitted_str}",
+                    bold=True,
+                )
+            )
+            for q in FORM_QUESTIONS:
+                paragraphs.append(
+                    _ooxml_paragraph(f"{to_persian_digits(q.number)}. {q.prompt}: {get_answer_display(q.number, ans)}")
+                )
+
+        paragraphs.append(
+            _ooxml_paragraph(
+                "۳. خروجی آماده در قالب یادداشت مصاحبه (گام ۱)",
+                bold=True,
+                size_half_pts=24,
+            )
+        )
+        for sub in submissions:
+            resp_num = int(sub["response_number"])
+            ans = sub.get("answers") or {}
+            for idx, line in enumerate(build_interview_template_lines(resp_num, ans)):
+                paragraphs.append(_ooxml_paragraph(line, bold=(idx == 0)))
+
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{''.join(paragraphs)}<w:sectPr/></w:body>"
+        "</w:document>"
+    )
+    content_types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    doc_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>'
+    )
+
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types_xml.encode("utf-8"))
+        zf.writestr("_rels/.rels", rels_xml.encode("utf-8"))
+        zf.writestr("word/_rels/document.xml.rels", doc_rels_xml.encode("utf-8"))
+        zf.writestr("word/document.xml", document_xml.encode("utf-8"))
+    return buf.getvalue()
+
+
+def build_form_docx_bytes_sync(
+    campaign: dict[str, Any],
+    submissions: list[dict[str, Any]],
+    *,
+    tz_name: str = "Asia/Tehran",
+) -> tuple[bytes, str]:
+    """Synchronously build an RTL Persian .docx report and return (bytes, filename)."""
+    campaign_id = int(campaign["id"])
     filename = f"hills_hive_form_{campaign_id}.docx"
-    return buf.getvalue(), filename
+    try:
+        docx_bytes = _build_with_python_docx(campaign, submissions, tz_name=tz_name)
+        return docx_bytes, filename
+    except ImportError:
+        logger.warning(
+            "python-docx is not installed; using built-in OOXML fallback for %s.",
+            filename,
+        )
+        docx_bytes = build_fallback_ooxml_docx_bytes(campaign, submissions, tz_name=tz_name)
+        return docx_bytes, filename
 
 
 async def generate_form_docx(

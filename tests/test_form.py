@@ -500,3 +500,52 @@ async def test_private_admin_form_hub_and_empty_docx(tmp_path: Path):
         assert any("هیچ پاسخی" in p.text for p in doc.paragraphs)
     finally:
         await close_db()
+
+
+def test_fallback_ooxml_docx_works_without_python_docx(monkeypatch):
+    """Ensure importing form_docx_service and generating .docx works even if python-docx is absent."""
+    import importlib
+    import sys
+    import bot.services.form_docx_service as docx_svc
+
+    real_docx = sys.modules.get("docx")
+    campaign = {
+        "id": 7,
+        "status": "closed",
+        "created_at": "2026-12-03T10:00:00+00:00",
+        "closed_at": "2026-12-03T12:00:00+00:00",
+    }
+    submissions = [
+        {
+            "response_number": 1,
+            "submitted_at": "2026-12-03T11:00:00+00:00",
+            "answers": {
+                "q1": "ضبط ویدیو معرفی",
+                "q2": "نور مناسب نبود و متوقف شدم",
+                "q3": "یادداشتی نداشتم",
+                "q4_choice": "2",
+                "q5": "باهم ۱۵ دقیقه تمرکز کنیم",
+                "q6_choices": ["0", "2"],
+                "q7": "فقط نوشتن ۳ خط اول",
+            },
+        }
+    ]
+
+    try:
+        monkeypatch.setitem(sys.modules, "docx", None)
+        importlib.reload(docx_svc)
+        fallback_bytes, filename = docx_svc.build_form_docx_bytes_sync(campaign, submissions)
+        assert filename == "hills_hive_form_7.docx"
+    finally:
+        if real_docx is not None:
+            sys.modules["docx"] = real_docx
+        else:
+            sys.modules.pop("docx", None)
+        importlib.reload(docx_svc)
+
+    # Validate the generated fallback bytes with python-docx
+    parsed = Document(BytesIO(fallback_bytes))
+    text = "\n".join(p.text for p in parsed.paragraphs)
+    assert "ضبط ویدیو معرفی" in text
+    assert "مصاحبه شماره: ۱ (بدون نام)" in text
+    assert "نقل‌قول دقیق از زبان عضو" in text
